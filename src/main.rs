@@ -95,10 +95,33 @@ fn export_file(source:&Path,dest:&Path,opt:&ExportSettings)->Result<(),String>{
  out.persist(dest).map_err(|e|e.to_string())?;
  Ok(())
 }
-struct App{path:Option<PathBuf>,tex:Option<TextureHandle>,rx:Option<mpsc::Receiver<Result<ColorImage,String>>>,error:String,zoom:f32,pan:Vec2,fit:bool,bg:u8,export_open:bool,export:ExportSettings,export_rx:Option<mpsc::Receiver<Result<PathBuf,String>>>,notice:String}
+struct Tab{path:Option<PathBuf>,tex:Option<TextureHandle>,rx:Option<mpsc::Receiver<Result<ColorImage,String>>>,error:String,zoom:f32,pan:Vec2,fit:bool,bg:u8}
+impl Default for Tab{fn default()->Self{Self{path:None,tex:None,rx:None,error:String::new(),zoom:1.,pan:Vec2::ZERO,fit:true,bg:0}}}
+struct App{tabs:Vec<Tab>,active:Option<usize>,path:Option<PathBuf>,tex:Option<TextureHandle>,rx:Option<mpsc::Receiver<Result<ColorImage,String>>>,error:String,zoom:f32,pan:Vec2,fit:bool,bg:u8,export_open:bool,export:ExportSettings,export_rx:Option<mpsc::Receiver<Result<PathBuf,String>>>,notice:String}
 impl App{
- fn open(&mut self,path:PathBuf,ctx:&egui::Context){self.path=Some(path.clone());self.tex=None;self.error.clear();self.fit=true;self.pan=Vec2::ZERO;let(tx,rx)=mpsc::channel();self.rx=Some(rx);let ctx=ctx.clone();thread::spawn(move||{let _=tx.send(render(&path));ctx.request_repaint();});}
- fn choose(&mut self,ctx:&egui::Context){if let Some(p)=rfd::FileDialog::new().add_filter("Векторные файлы",&["svg","svgz","ai","eps","pdf"]).pick_file(){self.open(p,ctx)}}
+ fn take_current(&mut self)->Tab{
+  Tab{path:self.path.take(),tex:self.tex.take(),rx:self.rx.take(),error:std::mem::take(&mut self.error),zoom:std::mem::replace(&mut self.zoom,1.),pan:std::mem::replace(&mut self.pan,Vec2::ZERO),fit:std::mem::replace(&mut self.fit,true),bg:std::mem::replace(&mut self.bg,0)}
+ }
+ fn park(&mut self){if let Some(i)=self.active.take(){let t=self.take_current();self.tabs[i]=t;}}
+ fn switch(&mut self,i:usize){
+  if self.active==Some(i)||i>=self.tabs.len(){return}
+  self.park();
+  let t=std::mem::take(&mut self.tabs[i]);
+  self.path=t.path;self.tex=t.tex;self.rx=t.rx;self.error=t.error;self.zoom=t.zoom;self.pan=t.pan;self.fit=t.fit;self.bg=t.bg;self.active=Some(i);self.export_open=false;
+ }
+ fn close(&mut self,i:usize){
+  if i>=self.tabs.len(){return}
+  if self.active==Some(i){self.park();self.tabs.remove(i);self.export_open=false;if !self.tabs.is_empty(){self.switch(i.min(self.tabs.len()-1));}}
+  else{self.tabs.remove(i);if let Some(a)=self.active{if i<a{self.active=Some(a-1);}}}
+ }
+ fn open(&mut self,path:PathBuf,ctx:&egui::Context){
+  if self.path.as_ref()==Some(&path){return}
+  if let Some(i)=self.tabs.iter().position(|t|t.path.as_ref()==Some(&path)){self.switch(i);return}
+  if self.tabs.len()>=16{self.notice="Можно открыть до 16 вкладок одновременно".into();return}
+  self.park();self.tabs.push(Tab::default());self.active=Some(self.tabs.len()-1);self.export_open=false;self.load(path,ctx);
+ }
+ fn load(&mut self,path:PathBuf,ctx:&egui::Context){self.path=Some(path.clone());self.tex=None;self.error.clear();self.fit=true;self.pan=Vec2::ZERO;let(tx,rx)=mpsc::channel();self.rx=Some(rx);let ctx=ctx.clone();thread::spawn(move||{let _=tx.send(render(&path));ctx.request_repaint();});}
+ fn choose(&mut self,ctx:&egui::Context){if let Some(paths)=rfd::FileDialog::new().add_filter("Векторные файлы",&["svg","svgz","ai","eps","pdf"]).pick_files(){for p in paths{self.open(p,ctx);}}}
  fn change(&mut self,f:f32){self.fit=false;self.zoom=(self.zoom*f).clamp(0.002,16.);}
  fn reset(&mut self){self.fit=true;self.pan=Vec2::ZERO;}
 
@@ -117,11 +140,12 @@ impl App{
      ui.label("Высота, px");if ui.add(egui::DragValue::new(&mut self.export.height).range(1..=8192)).changed(){self.export.width=(self.export.height as f64*self.export.ratio).round().clamp(1.,8192.) as u32;}ui.end_row();
      ui.label("Фон");if !self.export.format.alpha()&&self.export.background==0{self.export.background=1;}
      egui::ComboBox::from_id_salt("export_bg").selected_text(["Прозрачный","Белый","Тёмный"][self.export.background as usize]).show_ui(ui,|ui|{if self.export.format.alpha(){ui.selectable_value(&mut self.export.background,0,"Прозрачный");}ui.selectable_value(&mut self.export.background,1,"Белый");ui.selectable_value(&mut self.export.background,2,"Тёмный");});ui.end_row();
+     if self.export.format==ExportFormat::Webp{ui.label("Сжатие");ui.label("Без потерь");ui.end_row();}
      if self.export.format==ExportFormat::Jpeg{ui.label("Качество");ui.add(egui::Slider::new(&mut self.export.quality,1..=100));ui.end_row();}
     });
     ui.horizontal(|ui|{for n in [1080u32,1920,2560,3840,4096]{if ui.small_button(format!("{n}")).clicked(){if self.export.ratio>=1.{self.export.width=n;self.export.height=(n as f64/self.export.ratio).round().max(1.) as u32;}else{self.export.height=n;self.export.width=(n as f64*self.export.ratio).round().max(1.) as u32;}}}});
     ui.weak("Пропорции сохраняются. Повторный рендеринг исходника.");
-    let valid=u64::from(self.export.width)*u64::from(self.export.height)<=40000000;
+    let valid=u64::from(self.export.width)*u64::from(self.export.height)<=40000000&&self.export.width<=8192&&self.export.height<=8192;
     if !valid{ui.colored_label(Color32::LIGHT_RED,"Максимум 40 Мп");}
     ui.add_space(8.);
     if ui.add_enabled(valid,egui::Button::new("Сохранить…")).clicked(){save=true;}
@@ -141,18 +165,41 @@ impl eframe::App for App{
  if let Some(result)=self.rx.as_ref().and_then(|r|r.try_recv().ok()){self.rx=None;match result{Ok(i)=>self.tex=Some(ctx.load_texture("image",i,TextureOptions::LINEAR)),Err(e)=>self.error=e}}
  if let Some(result)=self.export_rx.as_ref().and_then(|r|r.try_recv().ok()){self.export_rx=None;self.notice=match result{Ok(p)=>format!("Сохранено: {}",p.display()),Err(e)=>format!("Ошибка экспорта: {e}")};}
  if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::S))&&self.tex.is_some()&&self.export_rx.is_none(){self.show_export();}
- if let Some(p)=ctx.input(|i|i.raw.dropped_files.iter().find_map(|f|f.path.clone())){self.open(p,ctx);}
+ let dropped=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>());for p in dropped{self.open(p,ctx);}
+ if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::W)){if let Some(a)=self.active{self.close(a);}}
+ if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::Tab)){if let Some(a)=self.active{let back=ctx.input(|i|i.modifiers.shift);let n=self.tabs.len();if n>0{self.switch(if back{(a+n-1)%n}else{(a+1)%n});}}}
  if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::O)){self.choose(ctx);}
  if ctx.input(|i|i.key_pressed(egui::Key::F)){self.reset();}
  egui::TopBottomPanel::top("tools").show(ctx,|ui|{ui.add_space(5.);ui.horizontal(|ui|{
  ui.strong("VectorView");ui.separator();if ui.button("Открыть…").clicked(){self.choose(ctx);}
  if ui.add_enabled(self.tex.is_some()&&self.export_rx.is_none(),egui::Button::new("Экспорт…")).on_hover_text("Ctrl+S").clicked(){self.show_export();}
- if ui.button("Обновить").clicked(){if let Some(p)=self.path.clone(){self.open(p,ctx);}}
+ if ui.button("Обновить").clicked(){if let Some(p)=self.path.clone(){self.load(p,ctx);}}
  ui.separator();if ui.button("-").clicked(){self.change(0.8);}
  ui.label(format!("{:.0}%",self.zoom*100.));if ui.button("+").clicked(){self.change(1.25);}
  if ui.button("Вписать").clicked(){self.reset();}if ui.button("100%").clicked(){self.fit=false;self.zoom=1.;self.pan=Vec2::ZERO;}
  ui.separator();egui::ComboBox::from_id_salt("bg").selected_text(["Шахматка","Белый","Тёмный"][self.bg as usize]).show_ui(ui,|ui|{ui.selectable_value(&mut self.bg,0,"Шахматка");ui.selectable_value(&mut self.bg,1,"Белый");ui.selectable_value(&mut self.bg,2,"Тёмный");});
  });ui.add_space(5.);});
+ if !self.tabs.is_empty(){
+  let mut go=None;let mut close=None;
+  egui::TopBottomPanel::top("tabs").show(ctx,|ui|{
+   ui.add_space(3.);
+   egui::ScrollArea::horizontal().auto_shrink([false,true]).show(ui,|ui|{
+    ui.horizontal(|ui|{
+     for i in 0..self.tabs.len(){
+      let selected=self.active==Some(i);let path=if selected{self.path.as_ref()}else{self.tabs[i].path.as_ref()};
+      let full=path.map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
+      let name=path.and_then(|p|p.file_name()).map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||"Файл".into());
+      let short=if name.chars().count()>30{format!("{}…",name.chars().take(29).collect::<String>())}else{name};
+      if ui.selectable_label(selected,short).on_hover_text(full).clicked(){go=Some(i);}
+      if ui.small_button("×").on_hover_text("Закрыть вкладку").clicked(){close=Some(i);}
+      ui.separator();
+     }
+     if ui.small_button("+").on_hover_text("Открыть файлы").clicked(){go=Some(usize::MAX);}
+    });
+   });ui.add_space(3.);
+  });
+  if let Some(i)=close{self.close(i);}else if let Some(i)=go{if i==usize::MAX{self.choose(ctx);}else{self.switch(i);}}
+ }
  egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal(|ui|{ui.label(self.path.as_ref().and_then(|p|p.file_name()).map(|s|s.to_string_lossy().into_owned()).unwrap_or("Файл не открыт".into()));if self.rx.is_some()||self.export_rx.is_some(){ui.spinner();}if let Some(t)=&self.tex{let [w,h]=t.size();ui.label(format!("{w} × {h} px"));}ui.weak("Колесо: масштаб · Перетаскивание: перемещение · F: вписать");});});
  if !self.notice.is_empty(){egui::TopBottomPanel::bottom("export_status").show(ctx,|ui|{ui.horizontal(|ui|{ui.label(&self.notice);if ui.small_button("×").clicked(){self.notice.clear();}});});}
  egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(23))).show(ctx,|ui|{
@@ -172,7 +219,7 @@ impl eframe::App for App{
  }
 }
 fn main()->eframe::Result<()>{
- eframe::run_native("VectorView",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1000.,700.]).with_min_inner_size([850.,350.]),..Default::default()},Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());if let Some(windir)=std::env::var_os("WINDIR"){if let Ok(bytes)=fs::read(PathBuf::from(windir).join("Fonts").join("segoeui.ttf")){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("segoe".into(),egui::FontData::from_owned(bytes).into());fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"segoe".into());fonts.families.entry(egui::FontFamily::Monospace).or_default().push("segoe".into());cc.egui_ctx.set_fonts(fonts);}}let mut app=App{path:None,tex:None,rx:None,error:String::new(),zoom:1.,pan:Vec2::ZERO,fit:true,bg:0,export_open:false,export:ExportSettings::default(),export_rx:None,notice:String::new()};if let Some(p)=std::env::args_os().nth(1){app.open(p.into(),&cc.egui_ctx);}Ok(Box::new(app))}))
+ eframe::run_native("VectorView",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1000.,700.]).with_min_inner_size([850.,350.]),..Default::default()},Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());if let Some(windir)=std::env::var_os("WINDIR"){if let Ok(bytes)=fs::read(PathBuf::from(windir).join("Fonts").join("segoeui.ttf")){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("segoe".into(),egui::FontData::from_owned(bytes).into());fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"segoe".into());fonts.families.entry(egui::FontFamily::Monospace).or_default().push("segoe".into());cc.egui_ctx.set_fonts(fonts);}}let mut app=App{tabs:Vec::new(),active:None,path:None,tex:None,rx:None,error:String::new(),zoom:1.,pan:Vec2::ZERO,fit:true,bg:0,export_open:false,export:ExportSettings::default(),export_rx:None,notice:String::new()};for p in std::env::args_os().skip(1){app.open(p.into(),&cc.egui_ctx);}Ok(Box::new(app))}))
 }
 #[cfg(test)] mod tests{use super::*;#[test]fn svg(){let d=tempfile::tempdir().unwrap();let p=d.path().join("test.svg");fs::write(&p,r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="25" fill="red"/></svg>"#).unwrap();let i=render(&p).unwrap();assert_eq!(i.size,[400,400]);assert!(i.pixels.iter().any(|x|x.a()==0));}#[test]fn eps(){if std::env::var_os("VECTORVIEW_TEST_GS").is_none(){return}let d=tempfile::tempdir().unwrap();let p=d.path().join("test.eps");fs::write(&p,b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n1 0 0 setrgbcolor 10 10 50 50 rectfill showpage\n").unwrap();assert!(render(&p).is_ok());}}
 
