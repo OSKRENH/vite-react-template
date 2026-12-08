@@ -9,12 +9,12 @@ jobs:
   portable:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build and package
         shell: pwsh
         run: ./build.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
-          name: VectorView-Windows-x64
+          name: VectorView-0.2-Windows-x64
           path: dist/VectorView/
           if-no-files-found: error
