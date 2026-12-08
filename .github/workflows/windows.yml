@@ -1,0 +1,20 @@
+name: VectorView Windows x64
+on:
+  push:
+    branches: [vectorview-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and package
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VectorView-Windows-x64
+          path: dist/VectorView/
+          if-no-files-found: error
